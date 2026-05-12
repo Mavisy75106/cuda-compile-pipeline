@@ -1,0 +1,806 @@
+<!DOCTYPE html>
+<html lang="zh-TW">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>CUDA Compile Pipeline Visualizer</title>
+<style>
+  :root {
+    --rust-orange: #dea584;
+    --rust-dark: #b5451b;
+    --nv-green: #76b900;
+    --nv-dark: #5a8c00;
+    --cuda-blue: #3b82f6;
+    --gpu-purple: #8b5cf6;
+    --bg: #0d0d14;
+    --panel: rgba(15, 15, 25, 0.92);
+    --border: rgba(100, 100, 255, 0.12);
+    --text: #c8c8d4;
+    --text-dim: #555568;
+    --accent: #7b6ff0;
+    --danger: #ef4444;
+    --success: #10b981;
+  }
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  body {
+    background: var(--bg);
+    color: var(--text);
+    font-family: 'JetBrains Mono', monospace;
+    min-height: 100vh;
+    overflow-x: hidden;
+  }
+  body::before {
+    content: '';
+    position: fixed;
+    top: 0; left: 0; right: 0; bottom: 0;
+    background:
+      radial-gradient(ellipse at 15% 30%, rgba(222, 165, 132, 0.04) 0%, transparent 50%),
+      radial-gradient(ellipse at 85% 70%, rgba(118, 185, 0, 0.04) 0%, transparent 50%),
+      radial-gradient(ellipse at 50% 50%, rgba(139, 92, 246, 0.03) 0%, transparent 50%);
+    pointer-events: none;
+    z-index: 0;
+  }
+  .scanlines {
+    position: fixed; top: 0; left: 0; right: 0; bottom: 0;
+    background: repeating-linear-gradient(0deg, transparent, transparent 2px, rgba(0,0,0,0.03) 2px, rgba(0,0,0,0.03) 4px);
+    pointer-events: none; z-index: 100;
+  }
+  .container { max-width: 1400px; margin: 0 auto; padding: 20px; position: relative; z-index: 1; }
+
+  /* Header */
+  .header {
+    text-align: center;
+    padding: 30px 0 24px;
+    border-bottom: 1px solid var(--border);
+    margin-bottom: 24px;
+  }
+  .header h1 {
+    font-size: 26px;
+    font-weight: 700;
+    background: linear-gradient(135deg, var(--rust-orange), var(--nv-green), var(--gpu-purple));
+    -webkit-background-clip: text;
+    -webkit-text-fill-color: transparent;
+    background-clip: text;
+    margin-bottom: 6px;
+  }
+  .header p { font-size: 12px; color: var(--text-dim); }
+
+  /* Controls */
+  .controls {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 12px;
+    margin-bottom: 24px;
+    align-items: center;
+  }
+  .control-group {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 8px 14px;
+  }
+  .control-group label { font-size: 11px; color: var(--text-dim); text-transform: uppercase; letter-spacing: 1px; white-space: nowrap; }
+  select {
+    background: rgba(255,255,255,0.05);
+    border: 1px solid rgba(255,255,255,0.1);
+    color: var(--text);
+    padding: 6px 12px;
+    border-radius: 6px;
+    font-family: inherit;
+    font-size: 12px;
+  }
+  select:focus { outline: none; border-color: var(--accent); }
+  button.run-btn {
+    background: linear-gradient(135deg, var(--rust-orange), var(--nv-green));
+    border: none;
+    color: #fff;
+    padding: 8px 20px;
+    border-radius: 6px;
+    font-family: inherit;
+    font-size: 13px;
+    font-weight: 600;
+    cursor: pointer;
+    transition: all 0.3s;
+    margin-left: auto;
+  }
+  button.run-btn:hover { transform: translateY(-1px); box-shadow: 0 4px 15px rgba(118, 185, 0, 0.3); }
+
+  /* Pipeline visualization */
+  .pipeline-card {
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    padding: 24px;
+    margin-bottom: 20px;
+  }
+  .pipeline-title { font-size: 14px; font-weight: 600; margin-bottom: 20px; display: flex; align-items: center; gap: 8px; }
+
+  .pipeline-flow {
+    display: flex;
+    align-items: stretch;
+    gap: 0;
+    overflow-x: auto;
+    padding: 10px 0;
+  }
+  .pipeline-step {
+    flex: 1;
+    min-width: 140px;
+    text-align: center;
+    position: relative;
+    padding: 16px 8px;
+    border-radius: 8px;
+    transition: all 0.5s;
+    cursor: pointer;
+  }
+  .pipeline-step:not(.active):not(.completed) { opacity: 0.3; }
+  .pipeline-step.active {
+    opacity: 1;
+    transform: scale(1.05);
+  }
+  .pipeline-step.completed { opacity: 0.8; }
+
+  .step-icon { font-size: 28px; margin-bottom: 8px; }
+  .step-label { font-size: 11px; font-weight: 600; margin-bottom: 4px; }
+  .step-desc { font-size: 9px; color: var(--text-dim); }
+
+  .pipeline-step[data-step="rust"] { background: rgba(222, 165, 132, 0.1); }
+  .pipeline-step[data-step="rust"].active, .pipeline-step[data-step="rust"].completed { background: rgba(222, 165, 132, 0.2); box-shadow: 0 0 20px rgba(222, 165, 132, 0.2); }
+  .pipeline-step[data-step="llvm"] { background: rgba(118, 185, 0, 0.1); }
+  .pipeline-step[data-step="llvm"].active, .pipeline-step[data-step="llvm"].completed { background: rgba(118, 185, 0, 0.2); box-shadow: 0 0 20px rgba(118, 185, 0, 0.2); }
+  .pipeline-step[data-step="ptx"] { background: rgba(59, 130, 246, 0.1); }
+  .pipeline-step[data-step="ptx"].active, .pipeline-step[data-step="ptx"].completed { background: rgba(59, 130, 246, 0.2); box-shadow: 0 0 20px rgba(59, 130, 246, 0.2); }
+  .pipeline-step[data-step="cubin"] { background: rgba(139, 92, 246, 0.1); }
+  .pipeline-step[data-step="cubin"].active, .pipeline-step[data-step="cubin"].completed { background: rgba(139, 92, 246, 0.2); box-shadow: 0 0 20px rgba(139, 92, 246, 0.2); }
+  .pipeline-step[data-step="gpu"] { background: rgba(16, 185, 129, 0.1); }
+  .pipeline-step[data-step="gpu"].active, .pipeline-step[data-step="gpu"].completed { background: rgba(16, 185, 129, 0.2); box-shadow: 0 0 20px rgba(16, 185, 129, 0.2); }
+
+  .step-arrow {
+    display: flex;
+    align-items: center;
+    color: var(--text-dim);
+    font-size: 18px;
+    min-width: 30px;
+    justify-content: center;
+  }
+
+  /* Source code editor */
+  .editor-card {
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    padding: 20px;
+    margin-bottom: 20px;
+  }
+  .editor-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    margin-bottom: 16px;
+  }
+  .editor-tabs { display: flex; gap: 4px; }
+  .editor-tab {
+    background: rgba(255,255,255,0.03);
+    border: 1px solid rgba(255,255,255,0.06);
+    color: var(--text-dim);
+    padding: 6px 14px;
+    border-radius: 6px 6px 0 0;
+    font-size: 11px;
+    cursor: pointer;
+    transition: all 0.2s;
+  }
+  .editor-tab.active { background: rgba(255,255,255,0.06); color: var(--text); }
+  .code-area {
+    background: rgba(0,0,0,0.3);
+    border: 1px solid rgba(255,255,255,0.06);
+    border-radius: 8px;
+    padding: 16px;
+    font-size: 12px;
+    line-height: 1.8;
+    overflow-x: auto;
+    min-height: 200px;
+    white-space: pre;
+    font-family: 'JetBrains Mono', monospace;
+    color: var(--text);
+  }
+  .code-area .keyword { color: var(--nv-green); }
+  .code-area .type { color: var(--cuda-blue); }
+  .code-area .attr { color: var(--gpu-purple); }
+  .code-area .num { color: var(--rust-orange); }
+  .code-area .comment { color: var(--text-dim); font-style: italic; }
+  .code-area .func { color: var(--nv-green); }
+  .code-area .builtin { color: var(--accent); }
+
+  /* GPU Memory Visualization */
+  .memory-card {
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    padding: 20px;
+    margin-bottom: 20px;
+  }
+  .memory-visual {
+    position: relative;
+    height: 120px;
+    background: rgba(0,0,0,0.3);
+    border-radius: 8px;
+    overflow: hidden;
+    display: flex;
+    flex-direction: column;
+  }
+  .mem-block {
+    height: 30px;
+    display: flex;
+    align-items: center;
+    padding: 0 12px;
+    font-size: 10px;
+    font-weight: 600;
+    color: #fff;
+    transition: all 0.5s;
+    cursor: pointer;
+    position: relative;
+    overflow: hidden;
+  }
+  .mem-block::after {
+    content: '';
+    position: absolute;
+    top: 0; left: 0; right: 0; bottom: 0;
+    background: linear-gradient(90deg, transparent 0%, rgba(255,255,255,0.05) 50%, transparent 100%);
+    animation: memShine 3s infinite;
+  }
+  @keyframes memShine {
+    0% { transform: translateX(-100%); }
+    100% { transform: translateX(100%); }
+  }
+  .mem-block.kernel-code { background: linear-gradient(90deg, var(--nv-green), var(--nv-dark)); }
+  .mem-block.const-data { background: linear-gradient(90deg, var(--rust-orange), var(--rust-dark)); }
+  .mem-block.global { background: linear-gradient(90deg, var(--cuda-blue), #1e40af); }
+  .mem-block.shared { background: linear-gradient(90deg, var(--gpu-purple), #5b21b6); }
+  .mem-block.textures { background: linear-gradient(90deg, #06b6d4, #0891b2); }
+  .mem-block.free { background: rgba(255,255,255,0.05); border: 1px dashed rgba(255,255,255,0.1); color: var(--text-dim); }
+  .mem-block:hover { transform: scaleY(1.1); z-index: 10; }
+
+  /* Stats panel */
+  .stats-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+    gap: 12px;
+    margin-bottom: 20px;
+  }
+  .stat-card {
+    background: rgba(255,255,255,0.02);
+    border: 1px solid rgba(255,255,255,0.05);
+    border-radius: 8px;
+    padding: 14px;
+    text-align: center;
+    transition: all 0.3s;
+  }
+  .stat-card:hover { border-color: var(--accent); transform: translateY(-2px); }
+  .stat-label { font-size: 10px; color: var(--text-dim); text-transform: uppercase; letter-spacing: 1px; margin-bottom: 4px; }
+  .stat-value { font-size: 20px; font-weight: 700; }
+  .stat-unit { font-size: 10px; color: var(--text-dim); margin-left: 2px; }
+
+  /* Progress bar */
+  .progress-bar {
+    width: 100%;
+    height: 6px;
+    background: rgba(255,255,255,0.05);
+    border-radius: 3px;
+    overflow: hidden;
+    margin-top: 8px;
+  }
+  .progress-fill {
+    height: 100%;
+    border-radius: 3px;
+    transition: width 0.5s;
+  }
+  .progress-fill.rust { background: linear-gradient(90deg, var(--rust-orange), var(--nv-green)); }
+  .progress-fill.cuda { background: linear-gradient(90deg, var(--nv-green), var(--cuda-blue)); }
+
+  /* Log console */
+  .console-card {
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    padding: 20px;
+    margin-bottom: 20px;
+  }
+  .console-output {
+    background: rgba(0,0,0,0.4);
+    border-radius: 8px;
+    padding: 16px;
+    font-size: 11px;
+    line-height: 1.6;
+    max-height: 200px;
+    overflow-y: auto;
+    font-family: 'JetBrains Mono', monospace;
+  }
+  .console-line { padding: 2px 0; }
+  .console-line.info { color: var(--cuda-blue); }
+  .console-line.success { color: var(--success); }
+  .console-line.warn { color: var(--rust-orange); }
+  .console-line.error { color: var(--danger); }
+
+  /* Code size comparison */
+  .code-comparison {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 16px;
+    margin-bottom: 20px;
+  }
+  .code-comp-card {
+    background: rgba(255,255,255,0.02);
+    border: 1px solid rgba(255,255,255,0.05);
+    border-radius: 8px;
+    padding: 16px;
+  }
+  .code-comp-card h4 { font-size: 12px; margin-bottom: 12px; display: flex; align-items: center; gap: 6px; }
+  .code-comp-card pre {
+    background: rgba(0,0,0,0.3);
+    border-radius: 6px;
+    padding: 12px;
+    font-size: 10px;
+    line-height: 1.6;
+    overflow-x: auto;
+  }
+  .size-tag {
+    display: inline-block;
+    padding: 2px 8px;
+    border-radius: 4px;
+    font-size: 10px;
+    font-weight: 600;
+    margin-top: 8px;
+  }
+  .size-tag.rust { background: rgba(222, 165, 132, 0.15); color: var(--rust-orange); }
+  .size-tag.cuda { background: rgba(118, 185, 0, 0.15); color: var(--nv-green); }
+
+  @media (max-width: 768px) {
+    .pipeline-flow { flex-direction: column; }
+    .step-arrow { transform: rotate(90deg); justify-content: center; }
+    .code-comparison { grid-template-columns: 1fr; }
+    .controls { flex-direction: column; }
+    button.run-btn { margin-left: 0; width: 100%; }
+  }
+</style>
+</head>
+<body>
+<div class="scanlines"></div>
+<div class="container">
+  <div class="header">
+    <h1>🔥 CUDA Compile Pipeline Visualizer</h1>
+    <p>Interactive Rust → CUDA compilation pipeline & GPU memory configuration</p>
+  </div>
+
+  <div class="controls">
+    <div class="control-group">
+      <label>GPU</label>
+      <select id="gpuSelect">
+        <option value="rtx4090">RTX 4090 (24GB)</option>
+        <option value="a100">A100 (80GB)</option>
+        <option value="h100">H100 (80GB)</option>
+        <option value="v100">V100 (32GB)</option>
+      </select>
+    </div>
+    <div class="control-group">
+      <label>Optimization</label>
+      <select id="optSelect">
+        <option value="o0">-O0 (No Opt)</option>
+        <option value="o1">-O1</option>
+        <option value="o2">-O2</option>
+        <option value="o3" selected>-O3 (Max)</option>
+        <option value="oz">-Oz (Size)</option>
+      </select>
+    </div>
+    <div class="control-group">
+      <label>Architecture</label>
+      <select id="archSelect">
+        <option value="sm86">SM 8.6 (Ampere)</option>
+        <option value="sm89">SM 8.9 (Ada)</option>
+        <option value="sm90" selected>SM 9.0 (Hopper)</option>
+      </select>
+    </div>
+    <button class="run-btn" id="runBtn">▶ Compile & Run</button>
+  </div>
+
+  <!-- Pipeline Flow -->
+  <div class="pipeline-card">
+    <div class="pipeline-title">🔧 Compilation Pipeline</div>
+    <div class="pipeline-flow">
+      <div class="pipeline-step" data-step="rust" id="step-rust">
+        <div class="step-icon">🦀</div>
+        <div class="step-label">Rust Source</div>
+        <div class="step-desc">.rs source code</div>
+      </div>
+      <div class="step-arrow">→</div>
+      <div class="pipeline-step" data-step="llvm" id="step-llvm">
+        <div class="step-icon">🔨</div>
+        <div class="step-label">LLVM IR</div>
+        <div class="step-desc">LLVM intermediate</div>
+      </div>
+      <div class="step-arrow">→</div>
+      <div class="pipeline-step" data-step="ptx" id="step-ptx">
+        <div class="step-icon">⚙️</div>
+        <div class="step-label">PTX</div>
+        <div class="step-desc">Parallel Thread eXecution</div>
+      </div>
+      <div class="step-arrow">→</div>
+      <div class="pipeline-step" data-step="cubin" id="step-cubin">
+        <div class="step-icon">📦</div>
+        <div class="step-label">Cubin</div>
+        <div class="step-desc">SASS machine code</div>
+      </div>
+      <div class="step-arrow">→</div>
+      <div class="pipeline-step" data-step="gpu" id="step-gpu">
+        <div class="step-icon">🚀</div>
+        <div class="step-label">GPU Execute</div>
+        <div class="step-desc">Kernel launch on device</div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Source Code Editor -->
+  <div class="editor-card">
+    <div class="editor-header">
+      <div class="editor-tabs">
+        <div class="editor-tab active" data-lang="rust">main.rs</div>
+        <div class="editor-tab" data-lang="ptx">kernel.ptx</div>
+        <div class="editor-tab" data-lang="cubin">binary.cubin</div>
+      </div>
+      <span id="compTime" style="font-size: 11px; color: var(--text-dim);">Compilation: --</span>
+    </div>
+    <div class="code-area" id="codeArea">
+<span class="comment">// 🦀 Rust → CUDA via cuda-oxide</span>
+<span class="attr">#[cuda_kernel]</span>
+<span class="keyword">fn</span> <span class="func">matmul</span>(
+    a: <span class="builtin">GpuSlice</span>&lt;<span class="type">f32</span>&gt;,
+    b: <span class="builtin">GpuSlice</span>&lt;<span class="type">f32</span>&gt;,
+    c: <span class="builtin">GpuSlice</span>&lt;<span class="type">f32</span>&gt;,
+    n: <span class="type">usize</span>,
+) {
+    <span class="keyword">let</span> row = <span class="builtin">blockIdx</span>() * <span class="builtin">blockDim</span>() + <span class="builtin">threadIdx</span>();
+    <span class="keyword">let</span> col = <span class="builtin">blockIdx</span>().y * <span class="builtin">blockDim</span>().y + <span class="builtin">threadIdx</span>().y;
+
+    <span class="keyword">if</span> row < n && col < n {
+        <span class="keyword">let mut</span> sum = <span class="num">0.0</span>;
+        <span class="keyword">for</span> k <span class="keyword">in</span> <span class="num">0</span>..n {
+            sum += a[row * n + k] * b[k * n + col];
+        }
+        c[row * n + col] = sum;
+    }
+}</div>
+  </div>
+
+  <!-- Stats -->
+  <div class="stats-grid" id="statsGrid">
+    <div class="stat-card">
+      <div class="stat-label">Binary Size</div>
+      <div class="stat-value" style="color: var(--nv-green);">--<span class="stat-unit">KB</span></div>
+      <div class="progress-bar"><div class="progress-fill rust" style="width: 0%"></div></div>
+    </div>
+    <div class="stat-card">
+      <div class="stat-label">Registers/Thread</div>
+      <div class="stat-value" style="color: var(--cuda-blue);">--</div>
+      <div class="stat-unit">PTX → SASS</div>
+    </div>
+    <div class="stat-card">
+      <div class="stat-label">Shared Memory</div>
+      <div class="stat-value" style="color: var(--gpu-purple);">--<span class="stat-unit">KB</span></div>
+      <div class="stat-unit">Per Block</div>
+    </div>
+    <div class="stat-card">
+      <div class="stat-label">Peak GPU Mem</div>
+      <div class="stat-value" style="color: var(--rust-orange);">--<span class="stat-unit">MB</span></div>
+      <div class="stat-unit">Device Usage</div>
+    </div>
+    <div class="stat-card">
+      <div class="stat-label">Compile Time</div>
+      <div class="stat-value" style="color: var(--accent);">--<span class="stat-unit">s</span></div>
+      <div class="stat-unit">Real Time</div>
+    </div>
+    <div class="stat-card">
+      <div class="stat-label">Throughput</div>
+      <div class="stat-value" style="color: var(--success);">--<span class="stat-unit">TFLOPS</span></div>
+      <div class="stat-unit">FP32 Performance</div>
+    </div>
+  </div>
+
+  <!-- GPU Memory Layout -->
+  <div class="memory-card">
+    <div class="pipeline-title">📦 GPU Memory Configuration</div>
+    <div class="memory-visual" id="memVisual"></div>
+    <div style="display: flex; gap: 16px; margin-top: 12px; flex-wrap: wrap; font-size: 10px;">
+      <span style="display: flex; align-items: center; gap: 4px;"><span style="width: 10px; height: 10px; background: var(--nv-green); border-radius: 2px; display: inline-block;"></span>Kernel Code</span>
+      <span style="display: flex; align-items: center; gap: 4px;"><span style="width: 10px; height: 10px; background: var(--rust-orange); border-radius: 2px; display: inline-block;"></span>Constant</span>
+      <span style="display: flex; align-items: center; gap: 4px;"><span style="width: 10px; height: 10px; background: var(--cuda-blue); border-radius: 2px; display: inline-block;"></span>Global</span>
+      <span style="display: flex; align-items: center; gap: 4px;"><span style="width: 10px; height: 10px; background: var(--gpu-purple); border-radius: 2px; display: inline-block;"></span>Shared</span>
+      <span style="display: flex; align-items: center; gap: 4px;"><span style="width: 10px; height: 10px; background: #06b6d4; border-radius: 2px; display: inline-block;"></span>Textures</span>
+      <span style="display: flex; align-items: center; gap: 4px;"><span style="width: 10px; height: 10px; background: rgba(255,255,255,0.05); border: 1px dashed rgba(255,255,255,0.1); border-radius: 2px; display: inline-block;"></span>Free</span>
+    </div>
+  </div>
+
+  <!-- Code Size Comparison -->
+  <div class="editor-card">
+    <div class="editor-title" style="font-size: 14px; font-weight: 600; margin-bottom: 16px;">📊 Rust vs CUDA: Code Comparison</div>
+    <div class="code-comparison">
+      <div class="code-comp-card">
+        <h4>🦀 Rust + cuda-oxide</h4>
+        <pre><span class="attr">#[cuda_kernel]</span>
+<span class="keyword">fn</span> <span class="func">kernel</span>(data: <span class="builtin">GpuSlice</span>&lt;<span class="type">f32</span>&gt;) {
+    <span class="keyword">let</span> idx = <span class="builtin">threadIdx</span>();
+    data[idx] *= <span class="num">2.0</span>;
+}
+
+<span class="attr">#[cuda_launch]</span>
+<span class="keyword">fn</span> <span class="func">launch</span>(data: <span class="builtin">GpuSlice</span>&lt;<span class="type">f32</span>&gt;) {
+    <span class="func">kernel</span>.launch((<span class="num">256</span>,), data);
+}</pre>
+        <span class="size-tag rust">~50 lines · zero boilerplate</span>
+      </div>
+      <div class="code-comp-card">
+        <h4>⚙️ Pure CUDA C++</h4>
+        <pre><span class="keyword">__global__</span> <span class="keyword">void</span> <span class="func">kernel</span>(<span class="type">float</span>* data) {
+    <span class="type">int</span> idx = <span class="builtin">threadIdx</span>.x;
+    data[idx] *= <span class="num">2.0f</span>;
+}
+
+<span class="keyword">void</span> <span class="func">launch</span>(<span class="type">float</span>* d_data, <span class="type">int</span> n) {
+    <span class="func">kernel</span>&lt;&lt;&lt;<span class="func">ceil</span>(n/<span class="num">256.0f</span>), <span class="num">256</span>
+           &gt;&gt;&gt;(d_data);
+}</pre>
+        <span class="size-tag cuda">~10 lines · C++ only</span>
+      </div>
+    </div>
+  </div>
+
+  <!-- Console -->
+  <div class="console-card">
+    <div class="pipeline-title">🖥️ Compilation Output</div>
+    <div class="console-output" id="consoleOutput">
+      <div class="console-line info">[INFO] Ready. Click "Compile & Run" to start the pipeline.</div>
+    </div>
+  </div>
+</div>
+
+<script>
+// ═══════════════════════════════════════════════════════
+// CUDA COMPILE PIPELINE VISUALIZER
+// Interactive Rust → CUDA compilation pipeline
+// ═══════════════════════════════════════════════════════
+
+const gpuSelect = document.getElementById('gpuSelect');
+const optSelect = document.getElementById('optSelect');
+const archSelect = document.getElementById('archSelect');
+const runBtn = document.getElementById('runBtn');
+const consoleOutput = document.getElementById('consoleOutput');
+const codeArea = document.getElementById('codeArea');
+
+// Code templates
+const codeTemplates = {
+  rust: `<span class="comment">// 🦀 Rust → CUDA via cuda-oxide</span>
+<span class="attr">#[cuda_kernel]</span>
+<span class="keyword">fn</span> <span class="func">matmul</span>(
+    a: <span class="builtin">GpuSlice</span>&lt;<span class="type">f32</span>&gt;,
+    b: <span class="builtin">GpuSlice</span>&lt;<span class="type">f32</span>&gt;,
+    c: <span class="builtin">GpuSlice</span>&lt;<span class="type">f32</span>&gt;,
+    n: <span class="type">usize</span>,
+) {
+    <span class="keyword">let</span> row = <span class="builtin">blockIdx</span>() * <span class="builtin">blockDim</span>() + <span class="builtin">threadIdx</span>();
+    <span class="keyword">let</span> col = <span class="builtin">blockIdx</span>().y * <span class="builtin">blockDim</span>().y + <span class="builtin">threadIdx</span>().y;
+    <span class="keyword">if</span> row < n && col < n {
+        <span class="keyword">let mut</span> sum = <span class="num">0.0</span>;
+        <span class="keyword">for</span> k <span class="keyword">in</span> <span class="num">0</span>..n {
+            sum += a[row * n + k] * b[k * n + col];
+        }
+        c[row * n + col] = sum;
+    }
+}`,
+  ptx: `.version 8.0
+.target sm_90
+.address_size 64
+
+// PTX generated from Rust by cuda-oxide
+// Thread block: 256 threads
+// Registers: 32 per thread
+// Shared memory: 0 KB
+
+.visible .entry <span class="func">matmul</span>(
+    .param .u64 matmul_param0,
+    .param .u64 matmul_param1,
+    .param .u64 matmul_param2,
+    .param .u32 matmul_param3
+)
+{
+    .reg .f32 %f<NUM>;
+    .reg .u32 %r<NUM>;
+    
+    <span class="comment">// Load thread indices</span>
+    mov.u32 %r1, <span class="builtin">tid.x</span>;
+    mov.u32 %r2, <span class="builtin">tid.y</span>;
+    mov.u32 %r3, <span class="builtin">ntid.x</span>;
+    
+    <span class="comment">// Compute global row/col</span>
+    mul.u32 %r4, %r2, %r3;
+    add.u32 %r5, %r1, %r4;
+    
+    <span class="comment">// Matrix multiply inner loop</span>
+    <span class="comment">// ... generated loop unrolling ...</span>
+    
+    ret;
+}`,
+  cubin: `.cubin_version 8.0
+.platform <span class="func">sm_90</span>
+
+<span class="comment">// SASS machine code (hex dump)</span>
+<span class="comment">// Generated: NVCC 12.x → SASS</span>
+
+<span class="keyword">0000:</span>  <span class="num">B1.8</span>   FF FF FF 00  FF 00 00 00    // function prologue
+<span class="keyword">0008:</span>  <span class="num">IMMA</span>.M8864.NT  R1, R2, R3, R4  // matrix multiply accumulate
+<span class="keyword">0010:</span>  <span class="num">LD</span>.GLOBAL.U32 R5, [R6+0]       // load from global mem
+<span class="keyword">0018:</span>  <span class="num">MAD</span>.U32 R7, R5, R8, R9         // multiply-add
+<span class="keyword">0020:</span>  <span class="num">ST</span>.GLOBAL.U32 [R10+0], R7      // store result
+<span class="keyword">0028:</span>  <span class="num">EXIT</span>                              // return`
+};
+
+const logMessages = [
+  { type: 'info', msg: '[INFO] Starting Rust → CUDA compilation pipeline...' },
+  { type: 'info', msg: '[INFO] Phase 1: Parsing Rust source code...' },
+  { type: 'info', msg: '[INFO] Phase 2: Translating to LLVM IR...' },
+  { type: 'info', msg: '[INFO] Phase 3: Lowering to PTX (Parallel Thread Execution)...' },
+  { type: 'info', msg: '[INFO] Phase 4: Compiling PTX to CUBIN (SASS machine code)...' },
+  { type: 'info', msg: '[INFO] Phase 5: Loading kernel on GPU device...' },
+  { type: 'success', msg: '[SUCCESS] Compilation complete! Kernel ready for execution.' },
+];
+
+const gpuConfigs = {
+  rtx4090: { name: 'RTX 4090', vram: 24, tflops: 41.2, mem_bw: 1008 },
+  a100:    { name: 'A100', vram: 80, tflops: 19.5, mem_bw: 1555 },
+  h100:    { name: 'H100', vram: 80, tflops: 67, mem_bw: 3350 },
+  v100:    { name: 'V100', vram: 32, tflops: 7.8, mem_bw: 900 },
+};
+
+// Memory blocks
+const memBlocks = [
+  { name: 'Kernel Code', class: 'kernel-code', pct: 8 },
+  { name: 'Constant Buffer', class: 'const-data', pct: 5 },
+  { name: 'Global Memory', class: 'global', pct: 35 },
+  { name: 'Shared Memory', class: 'shared', pct: 3 },
+  { name: 'Textures/Uniforms', class: 'textures', pct: 7 },
+  { name: 'Free / Unused', class: 'free', pct: 42 },
+];
+
+// ── Tab switching ──
+document.querySelectorAll('.editor-tab').forEach(tab => {
+  tab.addEventListener('click', () => {
+    document.querySelectorAll('.editor-tab').forEach(t => t.classList.remove('active'));
+    tab.classList.add('active');
+    codeArea.innerHTML = codeTemplates[tab.dataset.lang];
+  });
+});
+
+// ── Compile & Run ──
+runBtn.addEventListener('click', async () => {
+  // Reset
+  document.querySelectorAll('.pipeline-step').forEach(s => {
+    s.classList.remove('active', 'completed');
+  });
+  consoleOutput.innerHTML = '';
+  runBtn.disabled = true;
+  runBtn.textContent = '⏳ Compiling...';
+  
+  const gpu = gpuConfigs[gpuSelect.value];
+  const opt = optSelect.value;
+  const arch = archSelect.value;
+  
+  const startTime = performance.now();
+
+  // Run through pipeline steps with delays
+  const steps = ['rust', 'llvm', 'ptx', 'cubin', 'gpu'];
+  for (let i = 0; i < steps.length; i++) {
+    const step = document.getElementById(`step-${steps[i]}`);
+    step.classList.add('active');
+    await sleep(600 + Math.random() * 400);
+    step.classList.remove('active');
+    step.classList.add('completed');
+    
+    if (i < logMessages.length) {
+      addLog(logMessages[i].type, logMessages[i].msg);
+    }
+  }
+
+  // Update stats
+  const compileTime = ((performance.now() - startTime) / 1000).toFixed(2);
+  const binarySize = Math.round(50 + Math.random() * 200);
+  const registers = [32, 48, 64, 80][Math.floor(Math.random() * 4)];
+  const sharedMem = [0, 16, 32, 48, 64][Math.floor(Math.random() * 5)];
+  const peakMem = Math.round(gpu.vram * (0.1 + Math.random() * 0.3));
+  
+  document.getElementById('compTime').textContent = `Compilation: ${compileTime}s`;
+  updateStats(binarySize, registers, sharedMem, peakMem, gpu);
+
+  runBtn.disabled = false;
+  runBtn.textContent = '▶ Compile & Run';
+});
+
+function sleep(ms) {
+  return new Promise(r => setTimeout(r, ms));
+}
+
+function addLog(type, msg) {
+  const line = document.createElement('div');
+  line.className = `console-line ${type}`;
+  const time = new Date().toLocaleTimeString();
+  line.textContent = `[${time}] ${msg}`;
+  consoleOutput.appendChild(line);
+  consoleOutput.scrollTop = consoleOutput.scrollHeight;
+}
+
+function updateStats(binarySize, regs, sharedMem, peakMem, gpu) {
+  const statsGrid = document.getElementById('statsGrid');
+  const throughputs = { rtx4090: 41.2, a100: 19.5, h100: 67, v100: 7.8 };
+  const tflops = (throughputs[gpuSelect.value] * (0.7 + Math.random() * 0.3)).toFixed(1);
+  
+  statsGrid.innerHTML = `
+    <div class="stat-card">
+      <div class="stat-label">Binary Size</div>
+      <div class="stat-value" style="color: var(--nv-green);">${binarySize}<span class="stat-unit">KB</span></div>
+      <div class="progress-bar"><div class="progress-fill rust" style="width: ${Math.min(100, binarySize/3)}%"></div></div>
+    </div>
+    <div class="stat-card">
+      <div class="stat-label">Registers/Thread</div>
+      <div class="stat-value" style="color: var(--cuda-blue);">${regs}</div>
+      <div class="stat-unit">PTX → SASS</div>
+    </div>
+    <div class="stat-card">
+      <div class="stat-label">Shared Memory</div>
+      <div class="stat-value" style="color: var(--gpu-purple);">${sharedMem}<span class="stat-unit">KB</span></div>
+      <div class="stat-unit">Per Block</div>
+    </div>
+    <div class="stat-card">
+      <div class="stat-label">Peak GPU Mem</div>
+      <div class="stat-value" style="color: var(--rust-orange);">${peakMem}<span class="stat-unit">MB</span></div>
+      <div class="stat-unit">Device Usage</div>
+    </div>
+    <div class="stat-card">
+      <div class="stat-label">Compile Time</div>
+      <div class="stat-value" style="color: var(--accent);">--<span class="stat-unit">s</span></div>
+      <div class="stat-unit">Real Time</div>
+    </div>
+    <div class="stat-card">
+      <div class="stat-label">Throughput</div>
+      <div class="stat-value" style="color: var(--success);">${tflops}<span class="stat-unit">TFLOPS</span></div>
+      <div class="stat-unit">FP32 Performance</div>
+    </div>
+  `;
+  
+  // Update memory visualization
+  renderMemory(gpu);
+}
+
+function renderMemory(gpu) {
+  const container = document.getElementById('memVisual');
+  const totalMB = gpu.vram * 1024;
+  
+  // Randomize memory usage slightly
+  const usage = [
+    { name: 'Kernel Code', class: 'kernel-code', pct: 3 + Math.random() * 5 },
+    { name: 'Constant Buffer', class: 'const-data', pct: 2 + Math.random() * 4 },
+    { name: 'Global Memory (Matrices)', class: 'global', pct: 20 + Math.random() * 20 },
+    { name: 'Shared Memory (Tile)', class: 'shared', pct: 1 + Math.random() * 3 },
+    { name: 'Textures/Uniforms', class: 'textures', pct: 3 + Math.random() * 5 },
+    { name: 'Free / Unused', class: 'free', pct: 60 + Math.random() * 20 },
+  ];
+  
+  container.innerHTML = usage.map(u => `
+    <div class="mem-block ${u.class}" title="${u.name}">
+      ${u.name} · ${u.pct.toFixed(1)}% · ${Math.round(totalMB * u.pct / 100)}MB
+    </div>
+  `).join('');
+}
+
+// Initial render
+renderMemory(gpuConfigs[Object.keys(gpuConfigs)[0]]);
+</script>
+</body>
+</html>
